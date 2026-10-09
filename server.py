@@ -2586,9 +2586,13 @@ def selftest():
     _old_ak = os.environ.get("DESK_AUTHORITY_KEY")
     _old_rk = os.environ.get("DESK_RUNNERS")
     _old_wk = os.environ.get("DESK_WITNESSES")
+    _old_wq = os.environ.get("DESK_WITNESS_QUORUM")
     os.environ["DESK_AUTHORITY_KEY"] = _AUTH_KEY
     os.environ["DESK_RUNNERS"] = json.dumps({"runner-1": _RUNNER_KEY})
     os.environ["DESK_WITNESSES"] = json.dumps({"witness-1": _WITNESS_KEY})
+    # The selftest's witness scenarios are single-witness by design;
+    # quorum=2 policy is pinned by lane-g/battery/policy_quorum_test.py.
+    os.environ["DESK_WITNESS_QUORUM"] = "1"
 
     def _mint(desk, subject_id, target, capability, not_after, nonce,
               claims=None):
@@ -3059,6 +3063,10 @@ def selftest():
         del os.environ["DESK_WITNESSES"]
     else:
         os.environ["DESK_WITNESSES"] = _old_wk
+    if _old_wq is None:
+        del os.environ["DESK_WITNESS_QUORUM"]
+    else:
+        os.environ["DESK_WITNESS_QUORUM"] = _old_wq
 
     # ---- INV4/I9: threshold evaluated at resolve (R040 N3b) ----
     d10 = Desk()
@@ -3210,8 +3218,9 @@ def selftest():
     rl = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list",
               "params": {}})
     names = [x["name"] for x in rl["result"]["tools"]]
-    t("stdio tools/list (12 tools)",
-      len(names) == 12 and "authority.mint_warrant" in names, str(len(names)))
+    t("stdio tools/list (13 tools)",
+      len(names) == 13 and "authority.mint_warrant" in names
+      and "witness.attest" in names, str(len(names)))
     rc = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
               "params": {"name": "experiment.create",
                          "arguments": {"exp_id": "T-9", "question": "q",
