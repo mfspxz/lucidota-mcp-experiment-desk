@@ -173,6 +173,11 @@ LANE G — WITNESS BINDING (2026-10-08, integrated):
   witness-journal.json, so EXECUTION_RECORD verification requires a
   data_dir. resolve() EXECUTION licensing requires witnessed=True on
   the row. Witness evidence kind: WITNESSED_EXECUTION.
+  witness.attest (0.5.0) is the dedicated submission tool: a witness
+  submits a signed witness/v1 attestation for a row; the server
+  verifies it against the pinned roots and stages the (row ->
+  attestation) linkage in the journal. verify() merges staged
+  attestations with caller-supplied ones — staging is never promotion.
 """
 import argparse
 import base64
@@ -181,12 +186,14 @@ import hmac
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from operator import ge, le, gt, lt, eq
 
 SERVER_NAME = "experiment-desk"
-SERVER_VERSION = "0.4.0"  # Lane G: witness binding enforced on EXECUTION_RECORD/v1
+SERVER_VERSION = "0.5.0"  # witness.attest submission tool (wave-25)
 
 LIFECYCLE = ("DRAFT", "PRE-REGISTERED", "RUNNING", "RESOLVED")
 VERIFICATION = ("UNKNOWN", "VERIFIED", "REFUTED")
@@ -289,6 +296,33 @@ def classify_bytes(content: bytes) -> str:
 
 class DeskError(Exception):
     pass
+
+
+class WitnessConfigError(Exception):
+    """DESK_WITNESS_QUORUM env is malformed — the caller fails closed."""
+
+
+def witness_quorum_from_env():
+    """Parse DESK_WITNESS_QUORUM -> positive int; default 2.
+
+    POLICY (verifier-mission/lane-g/POLICY.md): min_witnesses=2 for
+    deployments where witness keys are NOT hardware-held. The desk's
+    witness roots are env-provisioned software keys (DESK_WITNESSES),
+    never hardware-held, so the deployment default is 2. Set
+    DESK_WITNESS_QUORUM=1 explicitly ONLY when every witness root meets
+    the policy's hardware-held criteria. Raises WitnessConfigError on
+    garbage or non-positive values — the caller fails closed (W-CONFIG).
+    """
+    raw = (os.environ.get("DESK_WITNESS_QUORUM") or "2").strip()
+    try:
+        q = int(raw)
+    except (TypeError, ValueError):
+        raise WitnessConfigError(
+            f"DESK_WITNESS_QUORUM={raw!r} is not an integer")
+    if q < 1:
+        raise WitnessConfigError(
+            f"DESK_WITNESS_QUORUM={q} must be a positive integer")
+    return q
 
 
 class Desk:
@@ -493,6 +527,11 @@ class Desk:
                 "lifecycle": "DRAFT", "prereg": None, "prereg_digest": None,
                 "observations": [], "artifacts": [], "resolution": None,
                 "seen_executions": {}, "tainted": set(),
+                # witness.attest: staged (row_id -> [{witness_id,
+                # witness_sha}]) attestation linkages. Bytes live in the
+                # binder's persisted witness registry; this is the row
+                # linkage. Staging is never promotion.
+                "witness_attestations": {},
             }
             return
         exp = self.experiments.get(event["exp_id"])
@@ -525,6 +564,20 @@ class Desk:
             exp["observations"].append(event["row"])
             # INV4/I10: refutation taints the target, permanently.
             exp["tainted"].add(event["row"]["refutes_row_id"])
+        elif typ == "witness_attested":
+            # witness.attest: stage a (row -> attestation) linkage.
+            # Journaled + replayed like everything else (I1). The
+            # attestation bytes live in the binder's persisted witness
+            # registry keyed by witness_sha; this event is the row
+            # linkage that verify() merges with caller-supplied
+            # attestations. Idempotent on replay (same witness_sha for
+            # the row is recorded once).
+            wa = exp.setdefault("witness_attestations", {})
+            lst = wa.setdefault(event["row_id"], [])
+            if not any(e["witness_sha"] == event["witness_sha"]
+                       for e in lst):
+                lst.append({"witness_id": event["witness_id"],
+                            "witness_sha": event["witness_sha"]})
         elif typ == "artifact_captured":
             art = event["artifact"]
             expected = (exp["artifacts"][-1]["sha256"]
@@ -929,17 +982,17 @@ class Desk:
                            "— replay REJECTed"), None
         return True, "", doc
 
-    def _witness_gate(self, exp_id, exec_bytes, witness_attestations_b64):
-        """Lane G integration: the witness-binding gate for
-        EXECUTION_RECORD/v1 verification.
+    def _witness_binder(self):
+        """Lane G: construct the WitnessBinder with the desk's provisioned
+        trust roots, or return a fail-closed REJECT dict.
 
-        Returns the binder's verdict dict (ACCEPT/REJECT/UNKNOWN). The
-        prototype (verifier-mission/lane-g/witness_binding.py) is
-        imported lazily so the desk has no hard import-time dependency
-        on it; its security properties are not modified. Fail-closed at
-        every step: missing module, missing data_dir (no persisted
-        witness journal), unprovisioned witness roots, or a non-ACCEPT
-        binder verdict all refuse promotion.
+        Shared preamble for the verify() witness gate and the
+        witness.attest submission tool — same trust (pinned DESK_WITNESSES
+        roots, provisioned by local policy, never caller-supplied), same
+        fail-closed posture at every step. The prototype's security
+        properties are not modified; this only constructs it.
+
+        Returns (binder, None) on success, (None, reject_dict) on failure.
         """
         try:
             import sys as _sys
@@ -951,41 +1004,98 @@ class Desk:
                 _sys.path.insert(0, lane_g)
             import witness_binding as _wb
         except Exception as e:
-            return {"verdict": "REJECT", "failed_check": "W-LOAD",
-                    "reason": ("W-LOAD: witness-binding module unavailable "
-                               f"({e}) — fail closed; execution records "
-                               "cannot promote without the witness gate.")}
+            return None, {"verdict": "REJECT", "failed_check": "W-LOAD",
+                          "reason": ("W-LOAD: witness-binding module "
+                                     f"unavailable ({e}) — fail closed; "
+                                     "execution records cannot promote "
+                                     "without the witness gate.")}
         if not self.data_dir:
-            return {"verdict": "REJECT", "failed_check": "W-JOURNAL",
-                    "reason": ("W-JOURNAL: witness binding requires a "
-                               "data_dir for the persisted witness "
-                               "replay/equivocation journal — fail closed. "
-                               "A memory-only witness journal would let "
-                               "restart replays through.")}
+            return None, {"verdict": "REJECT", "failed_check": "W-JOURNAL",
+                          "reason": ("W-JOURNAL: witness binding requires a "
+                                     "data_dir for the persisted witness "
+                                     "replay/equivocation journal — fail "
+                                     "closed. A memory-only witness journal "
+                                     "would let restart replays through.")}
         try:
             roots = _wb.load_witness_roots(os.environ.get("DESK_WITNESSES"))
         except Exception as e:
-            return {"verdict": "REJECT", "failed_check": "W-ROOTS",
-                    "reason": f"W-ROOTS: {e} — fail closed"}
+            return None, {"verdict": "REJECT", "failed_check": "W-ROOTS",
+                          "reason": f"W-ROOTS: {e} — fail closed"}
         if not roots:
-            return {"verdict": "REJECT", "failed_check": "W-NOROOTS",
-                    "reason": ("W-NOROOTS: no provisioned witness trust "
-                               "roots (DESK_WITNESSES) — an execution "
-                               "record cannot be independently witnessed; "
-                               "fail closed. Witness roots are provisioned "
-                               "by local policy, never by callers.")}
+            return None, {"verdict": "REJECT", "failed_check": "W-NOROOTS",
+                          "reason": ("W-NOROOTS: no provisioned witness "
+                                     "trust roots (DESK_WITNESSES) — an "
+                                     "execution record cannot be "
+                                     "independently witnessed; fail closed. "
+                                     "Witness roots are provisioned by local "
+                                     "policy, never by callers.")}
+        # POLICY (verifier-mission/lane-g/POLICY.md): min_witnesses=2 for
+        # deployments where witness keys are not hardware-held. The desk's
+        # roots are env-provisioned software keys — never hardware-held —
+        # so the default is 2. DESK_WITNESS_QUORUM=1 is honored only as an
+        # explicit operator decision when every root meets the policy's
+        # hardware-held criteria.
+        try:
+            quorum = witness_quorum_from_env()
+        except WitnessConfigError as e:
+            return None, {"verdict": "REJECT", "failed_check": "W-CONFIG",
+                          "reason": f"W-CONFIG: {e} — fail closed"}
         binder = _wb.WitnessBinder(
             desk=self, witness_roots=roots, runner_roots=self._runner_keys,
-            journal_path=os.path.join(self.data_dir, "witness-journal.json"))
-        atts = []
+            journal_path=os.path.join(self.data_dir, "witness-journal.json"),
+            min_witnesses=quorum)
+        return binder, None
+
+    def _witness_gate(self, exp_id, row_id, exec_bytes,
+                      witness_attestations_b64):
+        """Lane G integration: the witness-binding gate for
+        EXECUTION_RECORD/v1 verification.
+
+        Returns the binder's verdict dict (ACCEPT/REJECT/UNKNOWN).
+        Attestations staged via witness.attest (journaled row ->
+        witness_sha linkages, bytes in the persisted witness registry)
+        merge with caller-supplied attestations here and go through the
+        SAME gate chain — staging never pre-approves; freshness is
+        re-checked at verify time and nonces are consumed only on ACCEPT.
+        Fail-closed at every step.
+        """
+        binder, rej = self._witness_binder()
+        if binder is None:
+            return rej
+        exp = self._get(exp_id)
+        # Staged attestations first: resolve bytes from the persisted
+        # registry. A staged linkage whose bytes are missing from the
+        # registry is journal divergence — fail closed.
+        staged_raw = []
+        for e in (exp.get("witness_attestations") or {}).get(row_id, []):
+            wsha = e["witness_sha"]
+            reg = binder._att_registry.get(wsha)
+            if reg is None:
+                return {"verdict": "REJECT", "failed_check": "W-JOURNAL",
+                        "reason": ("W-JOURNAL: staged witness attestation "
+                                   f"{wsha[:12]} for row {row_id} is not in "
+                                   "the persisted witness registry — "
+                                   "journal divergence, fail closed.")}
+            staged_raw.append(bytes.fromhex(reg["bytes_hex"]))
+        # Dedupe by bytes: a caller re-supplying a staged attestation
+        # counts once (the nonce is single-use; double-counting would
+        # W-REPLAY a legitimate call).
+        atts, seen = [], set()
+        for raw in staged_raw:
+            if raw not in seen:
+                seen.add(raw)
+                atts.append(raw)
         for i, b64a in enumerate(witness_attestations_b64 or []):
             try:
-                atts.append(base64.b64decode(b64a, validate=True))
+                raw = base64.b64decode(b64a, validate=True)
             except Exception:
                 return {"verdict": "REJECT", "failed_check": "W-PARSE",
                         "reason": (f"W-PARSE: witness attestation #{i} is "
                                    "not valid base64")}
-        exp = self._get(exp_id)
+            if raw in seen:
+                continue
+            seen.add(raw)
+            atts.append(raw)
         return binder.verify(exec_bytes, atts,
                              exp.get("subject_id") or "", exp_id)
 
@@ -1132,7 +1242,7 @@ class Desk:
             # the record promotes only when an INDEPENDENT witness
             # attests it. Missing/bad/unknown witness binding REJECTS
             # (fail closed); witness UNKNOWN is never promoted.
-            wv = self._witness_gate(exp_id, bound_bytes,
+            wv = self._witness_gate(exp_id, row_id, bound_bytes,
                                     witness_attestations)
             if wv["verdict"] != "ACCEPT":
                 return self._verify_reject(
@@ -1288,6 +1398,223 @@ class Desk:
                            "tolerances_used": tolerances_used,
                            "tolerance_default": DEFAULT_TOLERANCE,
                            "prereg_tolerance_caps": declared_caps})}
+
+    def _attest_reject(self, exp_id, row_id, witness_id, failed_check,
+                       reason, checks):
+        """witness.attest REJECT envelope: fail closed, always receipted."""
+        checks = (list(checks)
+                  + [check(f"witness gate ({failed_check})", False, reason)])
+        return {"exp_id": exp_id, "row_id": row_id, "witness_id": witness_id,
+                "result": "REJECT", "failed_check": failed_check,
+                "reason": reason,
+                "receipt": receipt("witness.attest", exp_id, "REJECT", checks,
+                                   extra={"row_id": row_id,
+                                          "witness_id": witness_id,
+                                          "failed_check": failed_check})}
+
+    def witness_attest(self, exp_id, row_id, witness_id, attestation_b64):
+        """witness.attest: the dedicated witness-submission tool.
+
+        A witness submits a signed witness/v1 attestation document
+        (base64) for a specific observation row. The server verifies the
+        attestation against the PINNED DESK_WITNESSES roots — the same
+        trust as the verify() gate; roots are provisioned by local
+        policy, never caller-supplied — and runs the full fail-closed
+        per-attestation gate chain: unknown witness (W-UNKNOWN), forged
+        signature (W-FORGE), stale (W-STALE), self-witness (W-SELF),
+        wrong binding (W-BIND), replay (W-REPLAY), equivocation
+        (W-EQUIVOCATE) all REJECT.
+
+        Only attestations that pass every gate are STAGED: the (row ->
+        attestation) linkage is recorded in the HMAC'd desk journal and
+        the bytes persist in the binder's witness registry. Staging is
+        NOT promotion — verify() merges staged attestations with
+        caller-supplied ones and enforces quorum, freshness re-check,
+        and single-use nonces at verify time (consumed only on ACCEPT).
+        A staged attestation can still W-STALE or W-QUORUM-fail later:
+        fail closed throughout.
+        """
+        checks = []
+        exp = self._get(exp_id)
+        row = next((r for r in exp["observations"] if r["row_id"] == row_id),
+                   None)
+        if row is None:
+            raise DeskError(f"unknown row_id: {row_id}")
+        # An attestation must bind an execution: only EXECUTION_RECORD-
+        # bound rows can be witnessed. Anything else is W-BIND — there is
+        # no execution for the attestation to bind to.
+        bound_hash = row.get("artifact_hash") or ""
+        bound_artifact = next(
+            (a for a in exp["artifacts"] if a["sha256"] == bound_hash), None)
+        bound_bytes = (self._load_artifact_bytes(bound_hash)
+                       if bound_artifact else None)
+        if (not bound_artifact or not bound_bytes
+                or bound_artifact.get("class") != "EXECUTION_RECORD"):
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-BIND",
+                "W-BIND: row has no bound EXECUTION_RECORD artifact — a "
+                "witness attestation must bind a runner-verified execution "
+                "record; there is nothing to witness here.", checks)
+        checks.append(check("row binds an EXECUTION_RECORD", True,
+                            f"artifact {bound_hash[:12]}"))
+        exec_bytes = bound_bytes
+        exec_sha = sha256_hex(exec_bytes)
+        subject_id = exp.get("subject_id") or ""
+        binder, rej = self._witness_binder()
+        if binder is None:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, rej["failed_check"],
+                rej["reason"], checks)
+        try:
+            att_bytes = base64.b64decode(attestation_b64, validate=True)
+        except Exception:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-PARSE",
+                "W-PARSE: attestation is not valid base64", checks)
+        try:
+            doc = json.loads(att_bytes)
+        except Exception:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-PARSE",
+                "W-PARSE: attestation does not parse as JSON", checks)
+        import witness_binding as _wb
+        if not isinstance(doc, dict) or doc.get("v") != _wb.WITNESS_V1:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-PARSE",
+                "W-PARSE: attestation is not a witness/v1 document", checks)
+        # The declared identity must match the attested identity — the
+        # signature authenticates the document's witness_id, not a
+        # caller-side label next to it.
+        if doc.get("witness_id") != witness_id:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-BIND",
+                f"W-BIND: declared witness_id {witness_id!r} does not match "
+                f"the attested witness_id {doc.get('witness_id')!r} — the "
+                "attestation does not authenticate the declared witness.",
+                checks)
+        checks.append(check("attestation parses as witness/v1", True,
+                            f"witness_id={witness_id}"))
+        wsha = sha256_hex(att_bytes)
+        # Witness-nonce replay FIRST (before the dry-run): if the nonce
+        # is already consumed in the persisted journal, the attestation
+        # is definitively a replay regardless of signature validity.
+        # (The dry-run's Gate 0 would otherwise report W-BASELINE when
+        # the exec nonce was consumed by an earlier verify() — precise
+        # reason here is W-REPLAY.)
+        nonce = doc.get("nonce")
+        if not nonce or nonce in binder._witness_nonces:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-REPLAY",
+                "W-REPLAY: witness nonce already consumed — replay "
+                "REJECTed (persisted replay journal).", checks)
+        # Dry-run: the FULL per-attestation gate chain (signature vs
+        # pinned roots, independence from the executor, freshness,
+        # binding, DAG, trust-root termination, exec-record baseline) on
+        # a scratch binder with a throwaway journal. The scratch quorum
+        # is 1: quorum is a verify-time property over the merged
+        # attestation set, so only a non-quorum failure rejects here.
+        # Nothing real is consumed — the scratch journal is discarded.
+        scratch_dir = tempfile.mkdtemp(prefix="witness-attest-scratch-")
+        try:
+            scratch = _wb.WitnessBinder(
+                desk=self, witness_roots=dict(binder.witness_roots),
+                runner_roots=dict(binder.runner_roots),
+                journal_path=os.path.join(scratch_dir,
+                                          "witness-journal.json"),
+                min_witnesses=1)
+            dry = scratch.verify(exec_bytes, [att_bytes], subject_id, exp_id)
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+        if (dry["verdict"] != "ACCEPT"
+                and dry.get("failed_check") != "W-QUORUM"):
+            return self._attest_reject(
+                exp_id, row_id, witness_id, dry.get("failed_check", "?"),
+                dry.get("reason", "witness gate refused"), checks)
+        checks.append(check("witness gate dry-run", True,
+                            "signature valid vs pinned root; independent of "
+                            "executor; fresh; bound to this execution"))
+        # Cross-call equivocation: one witness, one execution per
+        # (witness, experiment, subject) — across the persisted log and
+        # across staged-but-unverified attestations.
+        ekey = (witness_id, exp_id, subject_id)
+        prior = binder._equivocation_log.get(ekey)
+        if prior is not None and prior != exec_sha:
+            return self._attest_reject(
+                exp_id, row_id, witness_id, "W-EQUIVOCATE",
+                "W-EQUIVOCATE: witness already attested a DIFFERENT "
+                "execution for this experiment/subject — an equivocating "
+                "witness attests nothing.", checks)
+        for rid, lst in (exp.get("witness_attestations") or {}).items():
+            for e in lst:
+                reg = binder._att_registry.get(e["witness_sha"])
+                if (reg is not None
+                        and reg["doc"].get("witness_id") == witness_id
+                        and reg["doc"].get("exp_id") == exp_id
+                        and reg["doc"].get("subject_id") == subject_id
+                        and reg["doc"].get("exec_sha")
+                        and reg["doc"].get("exec_sha") != exec_sha):
+                    return self._attest_reject(
+                        exp_id, row_id, witness_id, "W-EQUIVOCATE",
+                        "W-EQUIVOCATE: witness already staged an "
+                        "attestation for a DIFFERENT execution "
+                        f"(row {rid}) in this experiment/subject.",
+                        checks)
+        # Stage, registry first then linkage: the binder's registry must
+        # hold the bytes for verify() to merge. Register + persist
+        # WITHOUT touching nonces — single-use consumption happens once,
+        # at verify() ACCEPT. Registry-first ordering means a crash can
+        # only orphan inert bytes, never a linkage pointing at missing
+        # bytes (which would fail closed at verify). Merge-safe: re-read
+        # the journal file in case a sibling staged concurrently between
+        # this binder's construction and now (the stdio server is
+        # single-threaded; this closes the residual window).
+        try:
+            with open(binder.journal_path) as f:
+                disk_state = json.load(f)
+            merged_reg = disk_state.get("registry", {})
+        except Exception:
+            merged_reg = {}
+        merged_reg[wsha] = {"doc": doc, "bytes_hex": att_bytes.hex()}
+        binder._att_registry.update(merged_reg)
+        binder._save_journal()
+        # Idempotent linkage: this exact attestation is already recorded
+        # for the row (bytes guaranteed present above) — return the
+        # existing acceptance, don't re-journal.
+        staged_here = [e["witness_sha"] for e in
+                       (exp.get("witness_attestations") or {}).get(row_id,
+                                                                  [])]
+        if wsha in staged_here:
+            checks.append(check("attestation already staged", True,
+                                "idempotent re-submit"))
+            return {"exp_id": exp_id, "row_id": row_id,
+                    "witness_id": witness_id, "result": "ACCEPT",
+                    "witness_sha": wsha, "staged": True,
+                    "note": "attestation already recorded for this row",
+                    "receipt": receipt("witness.attest", exp_id, "ACCEPT",
+                                       checks,
+                                       extra={"row_id": row_id,
+                                              "witness_id": witness_id,
+                                              "witness_sha": wsha,
+                                              "staged": True})}
+        # The (row -> attestation) linkage in the HMAC'd desk journal
+        # (replayed on restart, I1).
+        self._apply_event({"type": "witness_attested", "exp_id": exp_id,
+                           "row_id": row_id, "witness_id": witness_id,
+                           "witness_sha": wsha, "timestamp": utcnow()})
+        checks.append(check("attestation staged", True,
+                            f"row {row_id} -> witness {witness_id}"))
+        return {"exp_id": exp_id, "row_id": row_id, "witness_id": witness_id,
+                "result": "ACCEPT", "witness_sha": wsha, "staged": True,
+                "receipt": receipt("witness.attest", exp_id, "ACCEPT", checks,
+                                   extra={"row_id": row_id,
+                                          "witness_id": witness_id,
+                                          "witness_sha": wsha,
+                                          "staged": True,
+                                          "note": ("staged, not promoted: "
+                                                   "quorum, freshness "
+                                                   "re-check, and nonce "
+                                                   "single-use are enforced "
+                                                   "at verify() time")})}
 
     def resolve(self, exp_id, prereg_digest, result, evidence_row_ids=None,
                 note=""):
@@ -1680,9 +2007,9 @@ class Desk:
                 "invariants": ["E1..E8 + INV1..INV4 (see server docstring)"],
                 "next_attack": nxt}
 
-# ---------------------------------------------------------------------------
+# ----------------------------------------
 # JSON-RPC 2.0 over stdio (MCP-compatible)
-# ---------------------------------------------------------------------------
+# ----------------------------------------
 
 TOOLS = [
     {"name": "experiment.create",
@@ -1813,6 +2140,37 @@ TOOLS = [
                                         "EXECUTION_RECORD/v1 rows; the "
                                         "witness gate runs after the A5-4 "
                                         "runner-signature check."}}}},
+    {"name": "witness.attest",
+     "description": "Lane G: submit a witness attestation for an "
+                    "observation row. The witness supplies a signed "
+                    "witness/v1 document (base64); the server verifies the "
+                    "signature against the PINNED DESK_WITNESSES roots "
+                    "(provisioned by local policy, never caller-supplied) "
+                    "and runs the full fail-closed gate chain — unknown "
+                    "witness (W-UNKNOWN), forged signature (W-FORGE), stale "
+                    "(W-STALE), self-witness (W-SELF), wrong binding "
+                    "(W-BIND), replay (W-REPLAY), equivocation "
+                    "(W-EQUIVOCATE) all REJECT. Passing attestations are "
+                    "STAGED in the journal; verify() merges staged "
+                    "attestations with caller-supplied ones for the "
+                    "EXECUTION witness gate (quorum, freshness re-check, "
+                    "and nonce single-use are enforced at verify time). "
+                    "Staging is not promotion.",
+     "inputSchema": {"type": "object",
+                     "required": ["exp_id", "row_id", "witness_id",
+                                  "attestation_b64"],
+                     "properties": {"exp_id": {"type": "string"},
+                                    "row_id": {"type": "string"},
+                                    "witness_id": {
+                                        "type": "string",
+                                        "description": "must match the "
+                                        "attestation document's "
+                                        "witness_id"},
+                                    "attestation_b64": {
+                                        "type": "string",
+                                        "description": "base64 witness/v1 "
+                                        "attestation document, signed with "
+                                        "the witness key"}}}},
     {"name": "experiment.resolve",
      "description": "Resolve the claim. SUPPORTED requires: every cited "
                     "row VERIFIED (E1), untainted (I10), kind-licensed for "
@@ -1883,6 +2241,7 @@ _DISPATCH = {
     "experiment.status": lambda d, a: d.status(**a),
     "experiment.ledger": lambda d, a: d.ledger(**a),
     "authority.mint_warrant": lambda d, a: d.authority_mint_warrant(**a),
+    "witness.attest": lambda d, a: d.witness_attest(**a),
 }
 
 
@@ -1930,10 +2289,10 @@ def handle_request(desk, req):
                 "id": req.get("id") if isinstance(req, dict) else None,
                 "error": {"code": -32603, "message": f"internal: {e}"}}
 
-# ---------------------------------------------------------------------------
+# ----------------------------------------
 # Self-test: exercises every tool, including every REJECT path.
 # Pins the REDTEAM-001 VERIFIER-FIX behaviors (INV1..INV4).
-# ---------------------------------------------------------------------------
+# ----------------------------------------
 
 def selftest():
     import subprocess
