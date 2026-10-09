@@ -3050,6 +3050,90 @@ def selftest():
       and "W-EQUIVOCATE" in _v6b["reason"])
     _td6.cleanup()
 
+    # ---- wave-32: staged-attest case (closes wave-25 receipt next_gap) ----
+    # Drive witness.attest (the MCP tool path), not the caller-supplied
+    # back-compat path: stage two attestations, then verify() with NO
+    # caller-supplied attestations -> VERIFIED witnessed=True, quorum=2.
+    _tdS = tempfile.TemporaryDirectory()
+    _old_rootsS = os.environ.get("DESK_WITNESSES")
+    _old_quorumS = os.environ.get("DESK_WITNESS_QUORUM")
+    _WIT2_KEY = "e5" * 32
+    os.environ["DESK_WITNESSES"] = json.dumps(
+        {"witness-1": _WITNESS_KEY, "witness-2": _WIT2_KEY})
+    os.environ["DESK_WITNESS_QUORUM"] = "2"
+    _dS = Desk(data_dir=_tdS.name)
+    _dgS = mkexp(_dS, "STA", claim_kind="EXECUTION",
+                 threshold={"metric": "completed", "op": ">=",
+                            "value": 1, "min_rows": 1})
+    _eS = _mkexec("staged-cmd", 0, {"n": 1}, "ok", "", {"os": "linux"},
+                  "exec-sta", claims={"completed": 1})
+    _aS = _dS.capture_artifact("STA", "exec", b64(json.dumps(_eS)))
+    _rS = _dS.record_observation("STA", _dgS, "sp1", {"completed": 1},
+                                 cmd="staged-attest",
+                                 artifact_hash=_aS["sha256"])
+
+    def _stage(wid, wkey, nonce):
+        _wbdoc = _wb.mint_witness_attestation(
+            bytes.fromhex(wkey), wid, json.dumps(_eS).encode(), "",
+            "STA", nonce)
+        return _dS.witness_attest("STA", _rS["row_id"], wid,
+                                  base64.b64encode(_wbdoc).decode())
+
+    _s1 = _stage("witness-1", _WITNESS_KEY, "wit-sta-1")
+    t("staged-attest: witness-1 staging ACCEPTs",
+      _s1["result"] == "ACCEPT" and _s1.get("staged") is True)
+    _s2 = _stage("witness-2", _WIT2_KEY, "wit-sta-2")
+    t("staged-attest: witness-2 staging ACCEPTs",
+      _s2["result"] == "ACCEPT" and _s2.get("staged") is True)
+    _s1b = _stage("witness-1", _WITNESS_KEY, "wit-sta-1")
+    t("staged-attest: re-stage idempotent ACCEPT",
+      _s1b["result"] == "ACCEPT" and _s1b.get("staged") is True)
+    _vS = _dS.verify("STA", _dgS, _rS["row_id"], {"completed": 1},
+                     _aS["sha256"])
+    t("staged-attest: staged quorum=2 -> VERIFIED witnessed=True",
+      _vS["result"] == "VERIFIED" and _vS.get("witnessed") is True)
+    # quorum not met: fresh experiment, one staged attestation -> REJECT
+    _dgS2 = mkexp(_dS, "STB", claim_kind="EXECUTION",
+                  threshold={"metric": "completed", "op": ">=",
+                             "value": 1, "min_rows": 1})
+    _eS2 = _mkexec("staged-cmd2", 0, {"n": 2}, "ok", "", {"os": "linux"},
+                   "exec-stb", claims={"completed": 1})
+    _aS2 = _dS.capture_artifact("STB", "exec", b64(json.dumps(_eS2)))
+    _rS2 = _dS.record_observation("STB", _dgS2, "sp1", {"completed": 1},
+                                  cmd="staged-attest",
+                                  artifact_hash=_aS2["sha256"])
+    _wbdoc2 = _wb.mint_witness_attestation(
+        bytes.fromhex(_WITNESS_KEY), "witness-1", json.dumps(_eS2).encode(),
+        "", "STB", "wit-stb-1")
+    _s3 = _dS.witness_attest("STB", _rS2["row_id"], "witness-1",
+                             base64.b64encode(_wbdoc2).decode())
+    t("staged-attest: one staged, quorum=2 -> REJECT W-QUORUM",
+      _s3["result"] == "ACCEPT"
+      and _dS.verify("STB", _dgS2, _rS2["row_id"], {"completed": 1},
+                     _aS2["sha256"])["result"] == "REJECT")
+    # malformed staging is rejected fail-closed (W-PARSE)
+    _s4 = _dS.witness_attest("STB", _rS2["row_id"], "witness-1",
+                             "!!!not-base64!!!")
+    t("staged-attest: malformed attestation -> REJECT W-PARSE",
+      _s4["result"] == "REJECT" and _s4.get("failed_check") == "W-PARSE")
+    # unknown witness at staging -> REJECT W-UNKNOWN
+    _wbdoc5 = _wb.mint_witness_attestation(
+        bytes.fromhex("f6" * 32), "mallory", json.dumps(_eS2).encode(),
+        "", "STB", "wit-stb-5")
+    _s5 = _dS.witness_attest("STB", _rS2["row_id"], "mallory",
+                             base64.b64encode(_wbdoc5).decode())
+    t("staged-attest: unknown witness -> REJECT W-UNKNOWN",
+      _s5["result"] == "REJECT" and _s5.get("failed_check") == "W-UNKNOWN")
+    if _old_rootsS is None:
+        del os.environ["DESK_WITNESSES"]
+    else:
+        os.environ["DESK_WITNESSES"] = _old_rootsS
+    if _old_quorumS is None:
+        del os.environ["DESK_WITNESS_QUORUM"]
+    else:
+        os.environ["DESK_WITNESS_QUORUM"] = _old_quorumS
+    _tdS.cleanup()
+
     # restore env
     if _old_ak is None:
         del os.environ["DESK_AUTHORITY_KEY"]
