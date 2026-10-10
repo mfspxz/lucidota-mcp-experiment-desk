@@ -105,8 +105,8 @@ See UNKNOWN list below. No `probably` is treated as PROVEN.
 
 ## Commits
 
-- Code changes: TBD
-- Documentation changes: TBD — this document
+- Code changes: none
+- Documentation changes: `ac3183b` — this document
 - Follow-up checkpoint or pin-ceremony doc: TBD
 
 ## Test counts
