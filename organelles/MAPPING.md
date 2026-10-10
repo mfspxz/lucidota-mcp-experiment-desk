@@ -17,7 +17,8 @@ brief's label.
 
 ## Capability units found (from the server's TOOLS list — the manifest was generated from it, not hand-typed)
 
-One organelle (`experiment-desk`, codon `ed`), 13 ops = the 13 MCP tools,
+One organelle (`experiment-desk`, codon `ex` — renamed from `ed` during the
+wave; the manifest declares `ex`), 13 ops = the 13 MCP tools,
 1:1. All share one indivisible state: the HMAC'd append-only journal +
 artifacts dir. Splitting would fragment the journal.
 
@@ -72,4 +73,5 @@ artifacts dir. Splitting would fragment the journal.
 - Receipts: content-addressed sha256, chained; `verify_chain` green in
   tests. The desk's own per-tool receipts ride inside the result payload;
   the host adds the organelle-level chained receipt.
-- Codon `ed`: checked unique against the migration-wide registry.
+- Codon `ex` (renamed from `ed` during the wave; the manifest declares `ex`):
+  checked unique against the migration-wide registry.
