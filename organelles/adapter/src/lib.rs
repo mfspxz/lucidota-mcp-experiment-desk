@@ -191,7 +191,7 @@ mod tests {
         let v = manifest_json();
         let m = validate_manifest_json(&v).expect("static manifest must validate");
         assert_eq!(m.name, "experiment-desk");
-        assert_eq!(m.codon, "ed");
+        assert_eq!(m.codon, "ex");
         assert_eq!(m.contracts.len(), 13);
         // every contract matches a real MCP tool name
         for c in &m.contracts {
@@ -241,7 +241,7 @@ mod tests {
             ],
         );
         let call =
-            |op: &str, input: Value| host.call(&ctx, "ed", op, input).expect(op);
+            |op: &str, input: Value| host.call(&ctx, "ex", op, input).expect(op);
 
         let exp = "ED-ORG-1";
         let r = call(
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(r["result"], "REFUTED_APPENDED");
 
         // unknown op -> clean failure, still receipted
-        assert!(host.call(&ctx, "ed", "bogus", json!({})).is_err());
+        assert!(host.call(&ctx, "ex", "bogus", json!({})).is_err());
 
         let n = host.verify_chain().expect("receipt chain must verify");
         assert!(n >= 12, "register + calls = >=12 receipts, got {n}");

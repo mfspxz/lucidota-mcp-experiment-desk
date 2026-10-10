@@ -23,19 +23,19 @@ artifacts dir. Splitting would fragment the journal.
 
 | Unit | MCP tool | Op class | Decision |
 |---|---|---|---|
-| Create experiment record (DRAFT) | `experiment.create` | Write, experiment.write | **Surface-adapted** (`ed`). No ref organelle models experiment lifecycles. |
-| Lock pre-registration (E6 digest-lock, I9 threshold) | `experiment.preregister` | Write, experiment.write | **Surface-adapted** (`ed`). |
-| PRE-REGISTERED → RUNNING | `experiment.start` | Write, experiment.write | **Surface-adapted** (`ed`). |
-| Resolve claim (SUPPORTED/REFUTED/INCONCLUSIVE, kind-licensed) | `experiment.resolve` | Write, experiment.write | **Surface-adapted** (`ed`). |
-| Append observation row (E2: always starts UNKNOWN; E5 global replay detection) | `experiment.record_observation` | Write, evidence.write | **Surface-adapted** (`ed`). |
-| Capture artifact (E4: sha256 + prev_hash chain) | `experiment.capture_artifact` | Write, evidence.write | **Surface-adapted** (`ed`). Justification: `ref-file-cas` stores content-addressed files, but artifacts here are hash-chained evidence with server-held bytes verified at `verify` time (I5) — different computation. |
-| Second-run verification (INV2: computed, never asserted) | `experiment.verify` | Write, evidence.write | **Surface-adapted** (`ed`). |
-| Append-only refutation (E3/I10: taints permanently) | `experiment.refute` | Write, evidence.write | **Surface-adapted** (`ed`). |
-| Replay detection query | `experiment.replay` | Write, evidence.write | **Surface-adapted** (`ed`). (Queries the global (cmd, hash, sweep) identity; classified Write because it can mint DUPLICATE verdicts in the journal.) |
-| Mint authority warrant (A5: server-minted authority only) | `authority.mint_warrant` | Write, authority.write | **Surface-adapted** (`ed`). |
-| Witness attestation submission | `witness.attest` | Write, authority.write | **Surface-adapted** (`ed`). |
-| Experiment status | `experiment.status` | ReadOnly | **Surface-adapted** (`ed`). |
-| Exchange-native ledger print | `experiment.ledger` | ReadOnly | **Surface-adapted** (`ed`). |
+| Create experiment record (DRAFT) | `experiment.create` | Write, experiment.write | **Surface-adapted** (`ex`). No ref organelle models experiment lifecycles. |
+| Lock pre-registration (E6 digest-lock, I9 threshold) | `experiment.preregister` | Write, experiment.write | **Surface-adapted** (`ex`). |
+| PRE-REGISTERED → RUNNING | `experiment.start` | Write, experiment.write | **Surface-adapted** (`ex`). |
+| Resolve claim (SUPPORTED/REFUTED/INCONCLUSIVE, kind-licensed) | `experiment.resolve` | Write, experiment.write | **Surface-adapted** (`ex`). |
+| Append observation row (E2: always starts UNKNOWN; E5 global replay detection) | `experiment.record_observation` | Write, evidence.write | **Surface-adapted** (`ex`). |
+| Capture artifact (E4: sha256 + prev_hash chain) | `experiment.capture_artifact` | Write, evidence.write | **Surface-adapted** (`ex`). Justification: `ref-file-cas` stores content-addressed files, but artifacts here are hash-chained evidence with server-held bytes verified at `verify` time (I5) — different computation. |
+| Second-run verification (INV2: computed, never asserted) | `experiment.verify` | Write, evidence.write | **Surface-adapted** (`ex`). |
+| Append-only refutation (E3/I10: taints permanently) | `experiment.refute` | Write, evidence.write | **Surface-adapted** (`ex`). |
+| Replay detection query | `experiment.replay` | Write, evidence.write | **Surface-adapted** (`ex`). (Queries the global (cmd, hash, sweep) identity; classified Write because it can mint DUPLICATE verdicts in the journal.) |
+| Mint authority warrant (A5: server-minted authority only) | `authority.mint_warrant` | Write, authority.write | **Surface-adapted** (`ex`). |
+| Witness attestation submission | `witness.attest` | Write, authority.write | **Surface-adapted** (`ex`). |
+| Experiment status | `experiment.status` | ReadOnly | **Surface-adapted** (`ex`). |
+| Exchange-native ledger print | `experiment.ledger` | ReadOnly | **Surface-adapted** (`ex`). |
 
 ## Reference-organelle check (all 12 considered, none adopted)
 
